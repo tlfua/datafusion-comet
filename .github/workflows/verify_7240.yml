@@ -19,7 +19,7 @@
 # upstream. It runs only the Iceberg-related CI:
 #
 #   iceberg-suites   Comet's Iceberg suites on every Spark profile, i.e. on every pinned
-#                    Iceberg version (1.5.2, 1.8.1, 1.10.0, 1.11.0), the same suites and
+#                    Iceberg version (1.8.1, 1.10.0, 1.11.0), the same suites and
 #                    profiles as pr_build_linux.yml.
 #   iceberg_1_*      Iceberg's own Spark tests with Comet, as ci.yml runs them.
 #   iceberg-1-12     Spark 4.1 with Iceberg 1.12.0, which no profile pins: the executor
@@ -32,7 +32,7 @@ name: Verify 7240 fix (Iceberg)
 on:
   push:
     branches:
-      - 'tlfua/ci/7240-fix-verify'
+      - 'tlfua/ci/7240-fix-verify-main'
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ env:
   RUST_BACKTRACE: 1
   RUSTFLAGS: "-Clink-arg=-fuse-ld=bfd"
   # The upstream main commit the fix branch is based on.
-  BASE_SHA: b82f5eaffa8e2461e8763259bce20260f2ab8fb1
+  BASE_SHA: f67d51d24aa9cac69a428df2a7b6655e4b042456
 
 jobs:
   build-native:
@@ -96,7 +96,7 @@ jobs:
       matrix:
         # Copied from dev/ci/linux-test-profiles.py.
         profile:
-          - {name: "Spark 3.4, JDK 17, Scala 2.12", java_version: "17", maven_opts: "-Pspark-3.4 -Pscala-2.12"}
+          - {name: "Spark 3.5, JDK 17, Scala 2.12", java_version: "17", maven_opts: "-Pspark-3.5 -Pscala-2.12"}
           - {name: "Spark 3.5, JDK 17, Scala 2.13", java_version: "17", maven_opts: "-Pspark-3.5 -Pscala-2.13"}
           - {name: "Spark 4.0, JDK 21", java_version: "21", maven_opts: "-Pspark-4.0"}
           - {name: "Spark 4.1, JDK 17", java_version: "17", maven_opts: "-Pspark-4.1"}
@@ -121,6 +121,7 @@ jobs:
           # The Iceberg suites of pr_build_linux.yml.
           suites: |
             org.apache.comet.CometIcebergNativeSuite
+            org.apache.comet.CometIcebergHdfsSuite
             org.apache.comet.CometIcebergEncryptionSuite
             org.apache.comet.CometIcebergRewriteActionSuite
             org.apache.comet.CometIcebergWriteActionSuite
@@ -135,16 +136,6 @@ jobs:
           maven_opts: ${{ matrix.profile.maven_opts }}
           upload-test-reports: true
           skip-native-build: true
-
-  iceberg_1_8:
-    name: Iceberg Spark SQL Tests (Iceberg 1.8)
-    uses: ./.github/workflows/iceberg_spark_test_reusable.yml
-    with:
-      iceberg-short: '1.8'
-      iceberg-full: '1.8.1'
-      spark-short: '3.4'
-      spark-full: '3.4.3'
-      java: 17
 
   iceberg_1_9:
     name: Iceberg Spark SQL Tests (Iceberg 1.9)
