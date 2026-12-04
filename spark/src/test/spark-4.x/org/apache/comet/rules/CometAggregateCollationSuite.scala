@@ -20,109 +20,152 @@
 package org.apache.comet.rules
 
 import scala.jdk.CollectionConverters._
+import scala.util.control.ControlThrowable
 
-import org.apache.spark.sql.{CometTestBase, Row}
-import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-import org.apache.spark.sql.comet.{CometBaseAggregate, CometSortAggregateExec}
-import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, StringType, StructField, StructType}
 
-import org.apache.comet.{CometConf, CometExplainInfo}
-import org.apache.comet.serde.{OperatorOuterClass, QueryPlanSerde}
+import org.apache.comet.CometConf
 
 /**
- * `canAggregateBeConverted` must reject the same grouping keys as `CometBaseAggregate.doConvert`.
- * End-to-end SQL cannot reach this today: Spark sorts collated grouping keys and Comet declines
- * that sort, so the aggregate never gets a native child. Plan the query with Comet disabled and
- * call the checks directly instead. See https://github.com/apache/datafusion-comet/issues/6906.
+ * EXPERIMENT ONLY (not for merge), for https://github.com/apache/datafusion-comet/issues/6906 and
+ * https://github.com/apache/datafusion-comet/pull/7566. The aggregate grouping guard on this
+ * branch is reverted to top-level only. Each case logs whether the aggregate or join ran in Comet
+ * and whether its rows match Spark. Search the CI log for `EXP6906`.
  */
 class CometAggregateCollationSuite extends CometTestBase {
 
-  private val collatedReason = "Grouping on non-default collated strings is not supported"
-
   private val lcase = StringType("UTF8_LCASE")
 
-  private def partialAggregate(keyType: DataType, keys: Seq[Any]): BaseAggregateExec = {
-    val schema = StructType(Seq(StructField("k", keyType)))
-    val rows = keys.map(Row(_)).asJava
-    var aggregate: BaseAggregateExec = null
-    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-      withTempView("collation_agg") {
-        spark.createDataFrame(rows, schema).createOrReplaceTempView("collation_agg")
-        val plan =
-          spark
-            .sql("SELECT k, count(*) FROM collation_agg GROUP BY k")
-            .queryExecution
-            .executedPlan
-        aggregate = stripAQEPlan(plan)
-          .collectFirst {
-            case agg: BaseAggregateExec
-                if agg.aggregateExpressions.nonEmpty &&
-                  agg.aggregateExpressions.forall(_.mode == Partial) =>
-              agg
+  // Every letter in both cases, so rows that are equal under UTF8_LCASE but differ in bytes are
+  // very likely to be split across partitions if anything hashes or compares raw bytes.
+  private val leftWords: Seq[String] =
+    (('a' to 'z') ++ ('A' to 'Z')).flatMap(c => Seq(s"$c", s"$c")).map(_.toString)
+  private val rightWords: Seq[String] = ('A' to 'Z').map(_.toString) ++ Seq("zz", "ZZ")
+
+  private val keyTypes: Seq[(String, DataType, String => Any)] = Seq(
+    ("string", lcase, (w: String) => w),
+    ("struct", StructType(Seq(StructField("s", lcase))), (w: String) => Row(w)),
+    ("array", ArrayType(lcase), (w: String) => Seq(w)))
+
+  private val configSets: Seq[(String, Seq[(String, String)])] = Seq(
+    "default" -> Seq.empty,
+    "allConvert" -> Seq(
+      CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> "true",
+      "spark.comet.convert.inMemoryCache.enabled" -> "true",
+      "spark.comet.convert.rdd.enabled" -> "true",
+      "spark.comet.convert.parquet.enabled" -> "true",
+      "spark.comet.convert.shuffleInput.enabled" -> "true",
+      "spark.comet.convert.broadcastBuildSide.enabled" -> "true",
+      "spark.comet.shuffle.native.partitioning.hash.nested.enabled" -> "true"))
+
+  private val noBroadcast = Seq(
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
+
+  // scalastyle:off println
+  private def log(s: String): Unit = println(s)
+  // scalastyle:on println
+
+  private def isOperator(n: String): Boolean =
+    n.contains("HashAggregate") || n.contains("SortAggregate") ||
+      n.contains("ObjectHashAggregate") || n.contains("Join")
+
+  private def operatorCounts(plan: SparkPlan): (Seq[String], Seq[String]) = {
+    val names = stripAQEPlan(plan).collect { case p => p.nodeName }.filter(isOperator)
+    names.partition(_.startsWith("Comet"))
+  }
+
+  private def rowsOf(df: DataFrame): Seq[String] = df.collect().map(_.toString).toSeq.sorted
+
+  private def guarded(name: String)(body: => Unit): Unit = {
+    try body
+    catch {
+      case e: ControlThrowable => throw e
+      case e: Throwable =>
+        log(s"EXP6906 case=$name error=${e.getClass.getName}: ${e.getMessage}")
+    }
+  }
+
+  private val printedPlanFor = scala.collection.mutable.Set.empty[String]
+
+  private def runCase(name: String, confs: Seq[(String, String)])(df: () => DataFrame): Unit =
+    guarded(name) {
+      spark.catalog.clearCache()
+      val expected = withSQLConf((CometConf.COMET_ENABLED.key -> "false") +: confs: _*) {
+        rowsOf(df())
+      }
+      spark.catalog.clearCache()
+      withSQLConf(confs: _*) {
+        val result = df()
+        val actual = rowsOf(result)
+        val plan = result.queryExecution.executedPlan
+        val (comet, sparkOps) = operatorCounts(plan)
+        val matches = expected == actual
+        log(
+          s"EXP6906 case=$name operatorInComet=${comet.nonEmpty} match=$matches " +
+            s"cometOps=${comet.mkString("[", ",", "]")} " +
+            s"sparkOps=${sparkOps.mkString("[", ",", "]")} " +
+            s"expectedRows=${expected.size} actualRows=${actual.size}")
+        val typeKey = name.split("/").head
+        if (comet.nonEmpty || !matches || printedPlanFor.add(typeKey)) {
+          log(s"EXP6906-PLAN case=$name\n$plan")
+        }
+        if (!matches) {
+          log(
+            s"EXP6906-DIFF case=$name expected=${expected.diff(actual)} " +
+              s"actual=${actual.diff(expected)}")
+        }
+      }
+      spark.catalog.clearCache()
+    }
+
+  test("EXP6906 nested collated keys: aggregate and join reachability") {
+    log(
+      "EXP6906 comet confs: " +
+        spark.conf.getAll.filter(_._1.startsWith("spark.comet")).toSeq.sorted.mkString(", "))
+    for ((typeName, keyType, wrap) <- keyTypes) guarded(s"$typeName/setup") {
+      val schema = StructType(Seq(StructField("k", keyType), StructField("v", StringType)))
+      def frame(words: Seq[String]): DataFrame =
+        spark.createDataFrame(
+          words.zipWithIndex.map { case (w, i) => Row(wrap(w), s"v$i") }.asJava,
+          schema)
+      withTable("exp_l", "exp_r") {
+        val sources: Seq[(String, () => DataFrame, () => DataFrame)] =
+          Seq(("local", () => frame(leftWords), () => frame(rightWords))) ++ {
+            var ok = false
+            guarded(s"$typeName/parquetSetup") {
+              withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+                frame(leftWords).write.format("parquet").saveAsTable("exp_l")
+                frame(rightWords).write.format("parquet").saveAsTable("exp_r")
+              }
+              ok = true
+            }
+            if (ok) {
+              Seq(
+                ("parquet", () => spark.table("exp_l"), () => spark.table("exp_r")),
+                (
+                  "cachedSorted",
+                  () => spark.table("exp_l").orderBy("k").cache(),
+                  () => spark.table("exp_r").orderBy("k").cache()))
+            } else {
+              Seq.empty
+            }
           }
-          .getOrElse(fail(s"No Partial aggregate for $keyType in:\n$plan"))
+        for ((srcName, l, r) <- sources; (confName, confs) <- configSets) {
+          val prefix = s"$typeName/$srcName/$confName"
+          runCase(s"$prefix/agg", confs)(() => l().groupBy("k").count())
+          runCase(s"$prefix/aggDistinct", confs)(() => l().select("k").distinct())
+          runCase(s"$prefix/joinBroadcast", confs)(() =>
+            l().as("a").join(r().as("b").hint("broadcast"), "k").select("a.v", "b.v"))
+          runCase(s"$prefix/joinShuffleHash", confs ++ noBroadcast)(() =>
+            l().as("a").join(r().as("b").hint("shuffle_hash"), "k").select("a.v", "b.v"))
+          runCase(s"$prefix/joinSortMerge", confs ++ noBroadcast)(() =>
+            l().as("a").join(r().as("b").hint("merge"), "k").select("a.v", "b.v"))
+        }
       }
     }
-    assert(aggregate.groupingExpressions.map(_.dataType) == Seq(keyType), aggregate.toString)
-    aggregate
-  }
-
-  private def stringKeyAggregate(keyType: StringType): BaseAggregateExec =
-    partialAggregate(keyType, Seq("a", "A", "b"))
-
-  /**
-   * Calls `doConvert` directly, so the sort below a collated key cannot mask its result, and
-   * returns the result with the fallback reasons it recorded on the aggregate. `doConvert` is
-   * shared by every aggregate serde, so the sort aggregate one stands in for all of them.
-   */
-  private def convertDirectly(
-      aggregate: BaseAggregateExec): (Option[OperatorOuterClass.Operator], Set[String]) = {
-    val result =
-      CometSortAggregateExec.doConvert(aggregate, OperatorOuterClass.Operator.newBuilder())
-    (result, aggregate.getTagValue(CometExplainInfo.FALLBACK_REASONS).getOrElse(Set.empty))
-  }
-
-  private def assertRejectsCollatedKey(aggregate: BaseAggregateExec): Unit = {
-    assert(!CometExecRule(spark).canAggregateBeConverted(aggregate, Partial))
-    assert(
-      CometBaseAggregate
-        .unsupportedGroupingReason(aggregate.groupingExpressions)
-        .contains(collatedReason))
-    val (result, reasons) = convertDirectly(aggregate)
-    assert(result.isEmpty)
-    assert(reasons.contains(collatedReason), reasons)
-  }
-
-  test("canAggregateBeConverted rejects a non-default collated grouping key (issue #6906)") {
-    val aggregate = stringKeyAggregate(lcase)
-    assert(QueryPlanSerde.isStringCollationType(aggregate.groupingExpressions.head.dataType))
-    assert(!CometExecRule(spark).canAggregateBeConverted(aggregate, Partial))
-    assert(
-      CometBaseAggregate
-        .unsupportedGroupingReason(aggregate.groupingExpressions)
-        .contains(collatedReason))
-  }
-
-  test("doConvert falls back on a non-default collated grouping key with the collation reason") {
-    val (result, reasons) = convertDirectly(stringKeyAggregate(lcase))
-    assert(result.isEmpty)
-    assert(reasons.contains(collatedReason), reasons)
-  }
-
-  test("a grouping key with a nested collated string in a struct is rejected") {
-    val keyType = StructType(Seq(StructField("s", lcase)))
-    assertRejectsCollatedKey(partialAggregate(keyType, Seq(Row("a"), Row("A"), Row("b"))))
-  }
-
-  test("a grouping key with a nested collated string in an array is rejected") {
-    val keyType = ArrayType(lcase)
-    assertRejectsCollatedKey(partialAggregate(keyType, Seq(Seq("a"), Seq("A"), Seq("b"))))
-  }
-
-  test("canAggregateBeConverted still accepts a default UTF8_BINARY grouping key") {
-    val aggregate = stringKeyAggregate(StringType)
-    assert(CometExecRule(spark).canAggregateBeConverted(aggregate, Partial))
-    assert(CometBaseAggregate.unsupportedGroupingReason(aggregate.groupingExpressions).isEmpty)
   }
 }

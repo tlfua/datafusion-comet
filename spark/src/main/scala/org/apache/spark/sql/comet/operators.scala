@@ -2584,7 +2584,7 @@ object CometBaseAggregate {
     if (groupingExpressions.exists(expr =>
         SupportLevel.containsType(expr.dataType, classOf[MapType]))) {
       Some("Grouping on map-containing types is not supported")
-    } else if (groupingExpressions.exists(expr => hasNonDefaultStringCollation(expr.dataType))) {
+    } else if (groupingExpressions.exists(expr => isStringCollationType(expr.dataType))) {
       // Collation-aware grouping requires collation-aware hashing/equality; Comet only
       // compares raw bytes, which would put rows that compare equal under the collation
       // into different groups. This applies to a collated string nested in a struct or an
